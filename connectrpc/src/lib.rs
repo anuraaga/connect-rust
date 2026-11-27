@@ -216,6 +216,33 @@ pub mod interceptor;
 pub mod payload;
 pub mod protocol;
 pub mod reflect;
+
+/// Counts message decodes on the current thread, so that tests can check
+/// that a message is decoded once. Internal, behind the `__decode-count`
+/// feature; not part of the public API.
+#[cfg(any(test, feature = "__decode-count"))]
+#[doc(hidden)]
+pub mod __decode_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The number of decodes on this thread since the last [`reset`].
+    pub fn get() -> usize {
+        COUNT.with(Cell::get)
+    }
+
+    /// Set this thread's count to zero.
+    pub fn reset() {
+        COUNT.with(|count| count.set(0));
+    }
+
+    pub(crate) fn add() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+}
 pub mod request;
 pub mod response;
 pub mod router;

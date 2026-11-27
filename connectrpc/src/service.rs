@@ -7572,12 +7572,12 @@ mod reflect_message_tests {
         Interceptor, Next, NextStream, PayloadStream, StreamRequest, StreamResponse, UnaryRequest,
         UnaryResponse,
     };
-    use crate::reflect::{MessageType, ReflectCow};
+    use crate::reflect::{MessageType, ReflectMessage};
 
     type Reflect = for<'a> fn(
         &RequestContext,
         &'a crate::Payload,
-    ) -> Option<Result<ReflectCow<'a>, ConnectError>>;
+    ) -> Option<Result<&'a dyn ReflectMessage, ConnectError>>;
 
     /// Records what `reflect_request` and `reflect_response` returned for
     /// each message, as `"<direction>: <type name>"`.
@@ -7729,8 +7729,9 @@ mod reflect_message_tests {
         Envelope::data(message).encode()
     }
 
-    /// Sends `body` to `path` and returns what the interceptor recorded.
-    async fn reflected(path: &str, content_type: &str, body: Bytes) -> Vec<String> {
+    /// Sends `body` to `path` and returns what the interceptor recorded,
+    /// and how many times messages were parsed.
+    async fn reflected(path: &str, content_type: &str, body: Bytes) -> (Vec<String>, usize) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let interceptors: Vec<Arc<dyn Interceptor>> = vec![Arc::new(Recorder(Arc::clone(&seen)))];
         let req = Request::builder()
@@ -7739,6 +7740,7 @@ mod reflect_message_tests {
             .header(header::CONTENT_TYPE, content_type)
             .body(Full::new(body))
             .unwrap();
+        crate::__decode_count::reset();
         let response = handle_request(
             router(),
             req,
@@ -7753,7 +7755,8 @@ mod reflect_message_tests {
         if let Ok(response) = response {
             response.into_body().collect().await.unwrap();
         }
-        seen.lock().unwrap().clone()
+        let seen = seen.lock().unwrap().clone();
+        (seen, crate::__decode_count::get())
     }
 
     const REQUEST: &str = "request: google.protobuf.StringValue";
@@ -7761,46 +7764,57 @@ mod reflect_message_tests {
 
     #[tokio::test]
     async fn connect_unary() {
-        let seen = reflected("/svc/Unary", "application/proto", message()).await;
+        let (seen, decodes) = reflected("/svc/Unary", "application/proto", message()).await;
         assert_eq!(seen, [REQUEST, RESPONSE]);
+        // The handler reuses the request the interceptor decoded.
+        assert_eq!(decodes, 2);
     }
 
     #[tokio::test]
     async fn grpc_unary() {
-        let seen = reflected("/svc/Unary", "application/grpc", enveloped(message())).await;
+        let (seen, decodes) =
+            reflected("/svc/Unary", "application/grpc", enveloped(message())).await;
         assert_eq!(seen, [REQUEST, RESPONSE]);
+        assert_eq!(decodes, 2);
     }
 
     #[tokio::test]
     async fn server_streaming() {
         let body = enveloped(message());
-        let seen = reflected("/svc/Stream", "application/connect+proto", body).await;
+        let (seen, decodes) = reflected("/svc/Stream", "application/connect+proto", body).await;
         assert_eq!(seen, [REQUEST, RESPONSE]);
+        assert_eq!(decodes, 2);
     }
 
     #[tokio::test]
     async fn client_streaming_reflects_each_message() {
         let body = [enveloped(message()), enveloped(message())].concat();
-        let seen = reflected("/svc/Upload", "application/connect+proto", body.into()).await;
+        let (seen, decodes) =
+            reflected("/svc/Upload", "application/connect+proto", body.into()).await;
         assert_eq!(seen, [REQUEST, REQUEST, RESPONSE]);
+        assert_eq!(decodes, 3);
     }
 
     #[tokio::test]
     async fn bidi_streaming() {
         let body = [enveloped(message()), enveloped(message())].concat();
-        let seen = reflected("/svc/Chat", "application/connect+proto", body.into()).await;
+        let (seen, decodes) =
+            reflected("/svc/Chat", "application/connect+proto", body.into()).await;
         assert_eq!(seen, [REQUEST, RESPONSE, REQUEST, RESPONSE]);
+        assert_eq!(decodes, 4);
     }
 
     #[tokio::test]
     async fn route_without_message_types_is_none() {
-        let seen = reflected("/svc/Plain", "application/proto", message()).await;
+        let (seen, decodes) = reflected("/svc/Plain", "application/proto", message()).await;
         assert_eq!(seen, ["request: none", "response: none"]);
+        // Only the handler decodes the request.
+        assert_eq!(decodes, 1);
     }
 
     #[tokio::test]
     async fn malformed_request_is_invalid_argument() {
-        let seen = reflected(
+        let (seen, _) = reflected(
             "/svc/Unary",
             "application/proto",
             Bytes::from_static(&[0xff]),

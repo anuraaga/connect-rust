@@ -118,15 +118,18 @@ pub struct Options {
     /// `RequestContext::reflect_request` and `reflect_response` (default:
     /// `false`, plugin opt `reflect_all_message_types`).
     ///
-    /// By default, [`generate_files`] records a message type only if it
-    /// generates the type with buffa reflection, and neither
-    /// `gate_reflect_on_crate_feature` nor `gate_impls_on_crate_features` is
-    /// set. It doesn't record extern-mapped types, or any type in
-    /// `protoc-gen-connect-rust` output, since buffa generates those
-    /// messages separately. Reading them returns `None`.
+    /// Reading a message reflects its view, so the view must implement
+    /// buffa's `ReflectMessage`, as views generated with vtable reflection
+    /// (`generate_reflection_vtable`) do. By default, [`generate_files`]
+    /// records a message type only if it generates the type that way, and
+    /// neither `gate_reflect_on_crate_feature` nor
+    /// `gate_impls_on_crate_features` is set. It doesn't record
+    /// extern-mapped types, or any type in `protoc-gen-connect-rust` output,
+    /// since buffa generates those messages separately. Reading them returns
+    /// `None`.
     ///
     /// Turn this on to record those types too. Every request and response
-    /// type must then implement buffa's `Reflectable`; for the well-known
+    /// type's view must then implement `ReflectMessage`; for the well-known
     /// types, enable `buffa-types`' `reflect` feature. This applies even if
     /// your crate doesn't enable connectrpc's `reflect` feature, since a
     /// crate that depends on yours can enable it.
@@ -930,6 +933,7 @@ impl<'a> TypeResolver<'a> {
         let config = self.ctx.config;
         let generated_here = !self.require_extern
             && config.generate_reflection
+            && config.generate_reflection_vtable
             && !config.gate_impls_on_crate_features
             && !config.gate_reflect_on_crate_feature;
         if !self.reflect_all_message_types && !generated_here {
@@ -2323,19 +2327,17 @@ fn generate_service_server(
             // Server streaming
             let input_fqn = m.input_type.as_deref().unwrap_or("");
             let input_owned = resolver.rust_type(input_fqn, package)?;
-            let call_handler = quote! {
-                let req = ::connectrpc::ServiceRequest::<#input_owned>::from_parts(&req, &body);
-                let resp = svc.#method_snake(ctx, req).await?;
-            };
             call_ss_arms.push(quote! {
                 #method_name => {
                     let svc = ::std::sync::Arc::clone(&self.inner);
                     ::std::boxed::Box::pin(async move {
-                        // The normalized body is owned by this future; the handler
-                        // borrows from it until it returns the response stream.
-                        let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<#input_owned>(request, format)?;
-                        let req: #input_view<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(&body, ctx.decode_options())?;
-                        #call_handler
+                        // Reuses the view an interceptor decoded with
+                        // `RequestContext::reflect_request`, if any. The view is
+                        // owned by this future; the handler borrows from it until
+                        // it returns the response stream.
+                        let req = ::connectrpc::dispatcher::codegen::take_request_view::<#input_view<'static>>(request)?;
+                        let req = ::connectrpc::ServiceRequest::<#input_owned>::from_parts(req.reborrow(), req.bytes());
+                        let resp = svc.#method_snake(ctx, req).await?;
                         ::std::result::Result::Ok(resp.map_body(|s| ::connectrpc::dispatcher::codegen::encode_response_stream::<#output_type, _, _>(s, format)))
                     })
                 }
@@ -2344,23 +2346,17 @@ fn generate_service_server(
             // Unary
             let input_fqn = m.input_type.as_deref().unwrap_or("");
             let input_owned = resolver.rust_type(input_fqn, package)?;
-            let call_handler = quote! {
-                let req = ::connectrpc::ServiceRequest::<#input_owned>::from_parts(&req, &body);
-                svc.#method_snake(ctx, req).await?.encode::<#output_type>(format)
-            };
             call_unary_arms.push(quote! {
                 #method_name => {
                     let svc = ::std::sync::Arc::clone(&self.inner);
                     ::std::boxed::Box::pin(async move {
-                        // Generated handlers are view-based, so the owned-message
-                        // cache an interceptor may have populated cannot be reused.
-                        // `encoded()` returns the (post-replacement) wire bytes —
-                        // a cheap `Bytes` clone for the common no-replacement case.
-                        // The normalized body is owned by this future; the handler
-                        // borrows from it for the duration of the call.
-                        let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<#input_owned>(request.encoded()?, format)?;
-                        let req: #input_view<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(&body, ctx.decode_options())?;
-                        #call_handler
+                        // Reuses the view an interceptor decoded with
+                        // `RequestContext::reflect_request`, if any. The view is
+                        // owned by this future; the handler borrows from it for
+                        // the duration of the call.
+                        let req = ::connectrpc::dispatcher::codegen::take_request_view::<#input_view<'static>>(request)?;
+                        let req = ::connectrpc::ServiceRequest::<#input_owned>::from_parts(req.reborrow(), req.bytes());
+                        svc.#method_snake(ctx, req).await?.encode::<#output_type>(format)
                     })
                 }
             });
@@ -2438,7 +2434,7 @@ fn generate_service_server(
                 &self,
                 path: &str,
                 ctx: ::connectrpc::RequestContext,
-                request: ::buffa::bytes::Bytes,
+                request: ::connectrpc::Payload,
                 format: ::connectrpc::CodecFormat,
             ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
                 let ::std::option::Option::Some(method) = path.strip_prefix(#path_prefix) else {
@@ -4886,6 +4882,7 @@ mod tests {
 
         fn reflection(options: &mut Options) {
             options.buffa.generate_reflection = true;
+            options.buffa.generate_reflection_vtable = true;
         }
 
         /// The `with_request_type` and `with_response_type` calls in `out`.
@@ -4922,20 +4919,20 @@ mod tests {
         }
 
         #[test]
+        fn not_recorded_with_bridge_reflection() {
+            let out = unified(LOCAL, |options| options.buffa.generate_reflection = true);
+            assert_eq!(calls(&out), (0, 0), "{out}");
+        }
+
+        #[test]
         fn not_recorded_when_reflection_is_gated() {
-            // Use vtable mode: buffa-codegen 0.9.2 panics when it gates
-            // bridge-mode reflection.
-            let gated_reflection = |options: &mut Options| {
-                reflection(options);
-                options.buffa.generate_reflection_vtable = true;
-            };
             let gate_reflect = unified(LOCAL, |options| {
-                gated_reflection(options);
+                reflection(options);
                 options.buffa.gate_reflect_on_crate_feature = true;
             });
             assert_eq!(calls(&gate_reflect), (0, 0), "{gate_reflect}");
             let gate_all = unified(LOCAL, |options| {
-                gated_reflection(options);
+                reflection(options);
                 options.buffa.gate_impls_on_crate_features = true;
             });
             assert_eq!(calls(&gate_all), (0, 0), "{gate_all}");

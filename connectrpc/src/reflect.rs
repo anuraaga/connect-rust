@@ -2,12 +2,12 @@
 //! `reflect` feature.
 
 #[cfg(feature = "reflect")]
-pub use buffa_descriptor::reflect::ReflectCow;
+use buffa::view::ViewReborrow;
 #[cfg(feature = "reflect")]
-use buffa_descriptor::reflect::Reflectable;
+pub use buffa_descriptor::reflect::ReflectMessage;
 
 #[cfg(feature = "reflect")]
-use crate::codec::{JsonDeserialize, JsonSerialize};
+use crate::codec::JsonDeserialize;
 #[cfg(feature = "reflect")]
 use crate::{ConnectError, Payload};
 
@@ -21,21 +21,19 @@ pub struct MessageType {
     #[cfg(feature = "reflect")]
     full_name: &'static str,
     #[cfg(feature = "reflect")]
-    reflect: for<'a> fn(&'a Payload) -> Result<ReflectCow<'a>, ConnectError>,
+    reflect: for<'a> fn(&'a Payload) -> Result<&'a dyn ReflectMessage, ConnectError>,
 }
 
 impl MessageType {
-    /// The message type `M`.
+    /// The message type `M`, whose view must implement buffa's
+    /// `ReflectMessage`, as views generated with vtable reflection do.
     #[cfg(feature = "reflect")]
     #[must_use]
     pub const fn of<M>() -> Self
     where
-        M: buffa::Message
-            + buffa::MessageName
-            + JsonSerialize
-            + JsonDeserialize
-            + Reflectable
-            + 'static,
+        M: buffa::HasMessageView + buffa::MessageName + JsonDeserialize + 'static,
+        M::View<'static>: ViewReborrow + 'static,
+        for<'b> <M::View<'static> as ViewReborrow>::Reborrowed<'b>: ReflectMessage,
     {
         Self {
             full_name: M::FULL_NAME,
@@ -52,7 +50,10 @@ impl MessageType {
     }
 
     #[cfg(feature = "reflect")]
-    pub(crate) fn reflect<'a>(&self, payload: &'a Payload) -> Result<ReflectCow<'a>, ConnectError> {
+    pub(crate) fn reflect<'a>(
+        &self,
+        payload: &'a Payload,
+    ) -> Result<&'a dyn ReflectMessage, ConnectError> {
         (self.reflect)(payload)
     }
 }
@@ -84,18 +85,23 @@ impl std::fmt::Debug for MessageType {
     }
 }
 
-/// Decodes `payload` as `M`, caching the result, and returns its reflection.
+/// Decodes `payload` as the view of `M`, caching it for the handler, and
+/// returns its reflection.
 #[cfg(feature = "reflect")]
-fn reflect_as<M>(payload: &Payload) -> Result<ReflectCow<'_>, ConnectError>
+fn reflect_as<M>(payload: &Payload) -> Result<&dyn ReflectMessage, ConnectError>
 where
-    M: buffa::Message + JsonDeserialize + JsonSerialize + Reflectable + 'static,
+    M: buffa::HasMessageView + JsonDeserialize + 'static,
+    M::View<'static>: ViewReborrow + 'static,
+    for<'b> <M::View<'static> as ViewReborrow>::Reborrowed<'b>: ReflectMessage,
 {
-    payload.message::<M>().map(Reflectable::reflect)
+    let view = payload.cached_view::<M::View<'static>>()?;
+    Ok(view.reborrow())
 }
 
 #[cfg(all(test, feature = "reflect"))]
 mod tests {
     use buffa::Message as _;
+    use buffa_types::google::protobuf::__buffa::view::DurationView;
     use buffa_types::google::protobuf::{Duration, Timestamp};
 
     use super::*;
@@ -131,8 +137,9 @@ mod tests {
             message.message_descriptor().full_name(),
             "google.protobuf.Duration"
         );
-        // The decoded message is cached for owned-message handlers.
-        assert_eq!(payload.message::<Duration>().unwrap().seconds, 5);
+        // The view is cached for the handler.
+        let view = payload.take_view::<DurationView<'static>>().unwrap();
+        assert_eq!(view.reborrow().seconds, 5);
     }
 
     #[test]
@@ -157,9 +164,11 @@ mod tests {
     }
 
     #[test]
-    fn payload_decoded_as_another_type_is_internal() {
+    fn payload_viewed_as_another_type_is_internal() {
+        use buffa_types::google::protobuf::__buffa::view::TimestampView;
+
         let payload = payload();
-        payload.message::<Timestamp>().unwrap();
+        payload.cached_view::<TimestampView<'static>>().unwrap();
         assert_eq!(
             code(context().reflect_request(&payload)),
             ErrorCode::Internal

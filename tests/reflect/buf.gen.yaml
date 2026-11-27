@@ -1,0 +1,23 @@
+# Code generation for the reflection tests. Regenerate with
+# `task generate:all`.
+#
+# Messages get vtable reflection, whose views implement `ReflectMessage`.
+# The service stubs record every message type with
+# `reflect_all_message_types`, since this split layout can't tell on its own
+# that the messages have reflection.
+version: v2
+plugins:
+  - local: ../../../buffa/target/release/protoc-gen-buffa
+    out: src/generated/buffa
+    strategy: all
+    opt: [views=true, json=true, reflect_mode=vtable]
+  - local: ../../../buffa/target/release/protoc-gen-buffa-packaging
+    out: src/generated/buffa
+    strategy: all
+  - local: ../../target/release/protoc-gen-connect-rust
+    out: src/generated/connect
+    opt: [buffa_module=crate::proto, reflect_all_message_types]
+  - local: ../../../buffa/target/release/protoc-gen-buffa-packaging
+    out: src/generated/connect
+    strategy: all
+    opt: [filter=services]

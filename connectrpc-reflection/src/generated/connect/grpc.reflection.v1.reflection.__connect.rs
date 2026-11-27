@@ -267,7 +267,7 @@ impl<T: ServerReflection> ::connectrpc::Dispatcher for ServerReflectionServer<T>
         &self,
         path: &str,
         ctx: ::connectrpc::RequestContext,
-        request: ::buffa::bytes::Bytes,
+        request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
         let ::std::option::Option::Some(method) = path

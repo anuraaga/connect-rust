@@ -135,10 +135,37 @@ pub struct Payload {
     bytes: Bytes,
     format: CodecFormat,
     decoded: OnceLock<Box<dyn AnyMessage>>,
+    /// A view decoded by `cached_view`, for `take_view` to hand to a view
+    /// handler, or for `message` and `take_message` to convert.
+    decoded_view: OnceLock<CachedView>,
     /// Boxed so a payload without a replacement (the server fast path)
     /// carries one pointer, not the message box plus its encode memo.
     replaced: Option<Box<Replacement>>,
     decode_options: buffa::DecodeOptions,
+}
+
+/// Counts a message parse, for the `__decode-count` feature.
+fn count_decode() {
+    #[cfg(any(test, feature = "__decode-count"))]
+    crate::__decode_count::add();
+}
+
+/// A view decoded by `Payload::cached_view`, and how to convert it to its
+/// owned message.
+struct CachedView {
+    view: Box<dyn Any + Send + Sync>,
+    to_owned: fn(&(dyn Any + Send + Sync)) -> Option<Box<dyn Any>>,
+}
+
+/// Converts a cached `OwnedView<V>` to its owned message.
+#[cfg(feature = "reflect")]
+fn view_to_owned<V>(view: &(dyn Any + Send + Sync)) -> Option<Box<dyn Any>>
+where
+    V: MessageView<'static> + 'static,
+    V::Owned: 'static,
+{
+    let view = view.downcast_ref::<OwnedView<V>>()?;
+    Some(Box::new(view.to_owned_message()))
 }
 
 /// A message set by [`Payload::set_message`] / [`Payload::from_message`],
@@ -166,6 +193,7 @@ impl Payload {
             bytes,
             format,
             decoded: OnceLock::new(),
+            decoded_view: OnceLock::new(),
             replaced: None,
             decode_options: buffa::DecodeOptions::new(),
         }
@@ -304,9 +332,17 @@ impl Payload {
         // (a caller-side type bug), only the winner's type is cached and
         // the other caller gets the wrong-type error below.
         if self.decoded.get().is_none() {
-            let m: M = match self.format {
-                CodecFormat::Proto => decode_proto_with_options(&self.bytes, &self.decode_options)?,
-                CodecFormat::Json => decode_json(&self.bytes)?,
+            let m: M = match self.owned_from_view() {
+                Some(m) => m,
+                None => {
+                    count_decode();
+                    match self.format {
+                        CodecFormat::Proto => {
+                            decode_proto_with_options(&self.bytes, &self.decode_options)?
+                        }
+                        CodecFormat::Json => decode_json(&self.bytes)?,
+                    }
+                }
             };
             let _ = self.decoded.set(Box::new(m));
         }
@@ -377,6 +413,11 @@ impl Payload {
                     ))
                 });
         }
+        if self.decoded.get().is_none()
+            && let Some(m) = self.owned_from_view()
+        {
+            return Ok(m);
+        }
         if let Some(cached) = self.decoded.into_inner() {
             let type_name = cached.type_name();
             return cached.into_any().downcast::<M>().map(|b| *b).map_err(|_| {
@@ -387,6 +428,7 @@ impl Payload {
                 ))
             });
         }
+        count_decode();
         match self.format {
             CodecFormat::Proto => decode_proto_with_options(&self.bytes, &self.decode_options),
             CodecFormat::Json => decode_json(&self.bytes),
@@ -440,6 +482,7 @@ impl Payload {
                 CodecFormat::Proto => self.encoded()?,
                 CodecFormat::Json => replaced.message.encode(CodecFormat::Proto)?,
             };
+            count_decode();
             return OwnedView::decode(bytes).map_err(|e| {
                 ConnectError::internal(format!("failed to decode replacement as view: {e}"))
             });
@@ -449,6 +492,7 @@ impl Payload {
                 "Payload::view requires a proto-encoded wire; use Payload::message for JSON",
             ));
         }
+        count_decode();
         OwnedView::decode_with_options(self.bytes.clone(), &self.decode_options).map_err(|e| {
             ConnectError::invalid_argument(format!("failed to decode payload as view: {e}"))
         })
@@ -469,6 +513,81 @@ impl Payload {
         // so a stale cache would never be visible — this is purely a
         // memory concern.
         self.decoded.take();
+        // A view handler takes this cache, so it must not outlive the body.
+        self.decoded_view.take();
+    }
+
+    /// Decode the body as the view `V` once and cache it, so that
+    /// [`take_view`](Self::take_view) can hand the same view to the
+    /// handler.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` if the body doesn't decode as `V`, or `Internal`
+    /// if it was already viewed as a different type.
+    #[cfg(feature = "reflect")]
+    pub(crate) fn cached_view<V>(&self) -> Result<&OwnedView<V>, ConnectError>
+    where
+        V: MessageView<'static> + Send + Sync + 'static,
+        V::Owned: Message + JsonDeserialize,
+    {
+        // Probe-then-set, as in `message()`.
+        if self.decoded_view.get().is_none() {
+            let view = self.decode_view::<V>()?;
+            let _ = self.decoded_view.set(CachedView {
+                view: Box::new(view),
+                to_owned: view_to_owned::<V>,
+            });
+        }
+        self.decoded_view
+            .get()
+            .and_then(|cached| cached.view.downcast_ref::<OwnedView<V>>())
+            .ok_or_else(|| {
+                ConnectError::internal(format!(
+                    "payload was previously viewed as another type, not {}",
+                    std::any::type_name::<V>()
+                ))
+            })
+    }
+
+    /// The view [`cached_view`](Self::cached_view) decoded, or a new decode
+    /// of the body as `V`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` if the body has to be decoded and doesn't decode
+    /// as `V`.
+    pub(crate) fn take_view<V>(mut self) -> Result<OwnedView<V>, ConnectError>
+    where
+        V: MessageView<'static> + Send + Sync + 'static,
+        V::Owned: Message + JsonDeserialize,
+    {
+        if let Some(Ok(view)) = self
+            .decoded_view
+            .take()
+            .map(|cached| cached.view.downcast::<OwnedView<V>>())
+        {
+            return Ok(*view);
+        }
+        self.decode_view()
+    }
+
+    /// The owned message of the cached view, if there is one and it is an
+    /// `M`.
+    fn owned_from_view<M: 'static>(&self) -> Option<M> {
+        let cached = self.decoded_view.get()?;
+        let owned = (cached.to_owned)(&*cached.view)?;
+        owned.downcast::<M>().ok().map(|m| *m)
+    }
+
+    /// Decode the body as the view `V`, normalizing JSON to proto first.
+    fn decode_view<V>(&self) -> Result<OwnedView<V>, ConnectError>
+    where
+        V: MessageView<'static> + Send,
+        V::Owned: Message + JsonDeserialize,
+    {
+        count_decode();
+        crate::handler::decode_request_view::<V>(self.encoded()?, self.format, &self.decode_options)
     }
 
     /// The wire bytes the dispatch path should actually send.
@@ -552,6 +671,54 @@ mod tests {
             ..Default::default()
         };
         Payload::new(encode_proto(&msg).unwrap(), CodecFormat::Proto)
+    }
+
+    #[test]
+    fn take_view_returns_the_cached_view() {
+        let payload = proto_payload("from the wire");
+        // Cache a view of different bytes, so a new decode would differ.
+        let cached = OwnedView::<StringValueView<'static>>::decode(
+            encode_proto(&StringValue {
+                value: "cached".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        payload
+            .decoded_view
+            .set(CachedView {
+                view: Box::new(cached),
+                to_owned: |_| None,
+            })
+            .ok()
+            .unwrap();
+        let view = payload.take_view::<StringValueView<'static>>().unwrap();
+        assert_eq!(view.reborrow().value, "cached");
+    }
+
+    #[test]
+    fn take_view_decodes_without_a_cache() {
+        let view = proto_payload("hello")
+            .take_view::<StringValueView<'static>>()
+            .unwrap();
+        assert_eq!(view.reborrow().value, "hello");
+    }
+
+    #[test]
+    fn set_message_drops_the_cached_view() {
+        let mut payload = proto_payload("old");
+        let view = OwnedView::<StringValueView<'static>>::decode(payload.bytes().clone()).unwrap();
+        let _ = payload.decoded_view.set(CachedView {
+            view: Box::new(view),
+            to_owned: |_| None,
+        });
+        payload.set_message(StringValue {
+            value: "new".into(),
+            ..Default::default()
+        });
+        let view = payload.take_view::<StringValueView<'static>>().unwrap();
+        assert_eq!(view.reborrow().value, "new");
     }
 
     #[test]

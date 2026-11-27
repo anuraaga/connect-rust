@@ -119,6 +119,10 @@ json = ["buffa/json"]
 # be generated with buffa reflection.
 reflect = ["dep:buffa-descriptor"]
 
+# Internal: counts message decodes, for tests that check a message is
+# decoded once. Not part of the public API.
+__decode-count = []
+
 # Compression algorithms
 gzip = ["dep:flate2"]
 zstd = ["dep:zstd"]

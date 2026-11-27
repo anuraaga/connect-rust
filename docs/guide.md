@@ -1260,9 +1260,8 @@ async fn intercept_unary(
     next: Next<'_>,
 ) -> Result<UnaryResponse, ConnectError> {
     if let Some(message) = req.ctx.reflect_request(&req.payload) {
-        // A `connectrpc::reflect::ReflectCow`, which derefs to
-        // `dyn ReflectMessage`.
-        self.check(&*message?)?;
+        // A `&dyn connectrpc::reflect::ReflectMessage`.
+        self.check(message?)?;
     }
     next.run(req).await
 }
@@ -1272,15 +1271,16 @@ async fn intercept_unary(
 `UnaryResponse::body`, or for each item of a response stream.
 
 Both return `None` if code generation didn't record the message type.
-`connectrpc-build` records the types it generates with buffa reflection
-(`generate_reflection`); for other types, such as extern-mapped ones or
-`protoc-gen-connect-rust` output, see the `reflect_all_message_types` option.
+`connectrpc-build` records the types it generates with vtable reflection
+(`generate_reflection` and `generate_reflection_vtable`); for other types,
+such as extern-mapped ones or `protoc-gen-connect-rust` output, see the
+`reflect_all_message_types` option.
 If your interceptor lets messages with `None` through, those methods go
 unchecked. To unit-test an interceptor, attach types to a context with
 `RequestContext::with_request_type` and `with_response_type`.
 
-Use vtable reflection (`generate_reflection_vtable`), since bridge reflection
-re-encodes the message on every call.
+Each request is decoded once, as a view: handlers reuse the view the
+interceptor read, for every kind of method.
 
 ### Short-circuiting and re-running
 

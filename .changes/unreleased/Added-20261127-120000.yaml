@@ -3,7 +3,9 @@ body: |-
     **`RequestContext::reflect_request` and `reflect_response` let
     interceptors read messages through buffa reflection.** With the new
     `reflect` feature, an interceptor such as a validator can read requests
-    and responses without knowing their types. Generated code records each
-    method's message types when it generates them with buffa reflection; the
-    new `reflect_all_message_types` codegen option records the rest.
+    and responses without knowing their types. A request read this way is
+    decoded once: handlers reuse the interceptor's view, for every kind of
+    method. Generated code records each method's message types when it
+    generates them with vtable reflection; the new
+    `reflect_all_message_types` codegen option records the rest.
 time: 2026-11-27T12:00:00.000000000+00:00

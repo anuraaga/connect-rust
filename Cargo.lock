@@ -2284,6 +2284,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "reflect-test"
+version = "0.0.0"
+dependencies = [
+ "buffa",
+ "buffa-descriptor",
+ "buffa-types",
+ "bytes",
+ "connectrpc",
+ "futures",
+ "http",
+ "http-body-util",
+ "serde",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

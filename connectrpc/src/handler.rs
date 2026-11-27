@@ -57,6 +57,7 @@ fn decode_request_error(e: &buffa::DecodeError) -> ConnectError {
 }
 
 /// Decode a request message from bytes using the specified codec format.
+#[cfg(test)]
 pub(crate) fn decode_request<Req>(
     request: &Bytes,
     format: CodecFormat,
@@ -106,9 +107,9 @@ where
 /// Type-erased unary handler for use in the router.
 pub(crate) trait ErasedHandler: Send + Sync {
     /// Handle a request, decoding the [`Payload`] to the concrete request
-    /// type. Owned-message handlers should call [`Payload::take_message`]
-    /// to reuse a decode an interceptor may already have cached; view
-    /// handlers should call [`Payload::encoded`] for the wire bytes.
+    /// type. Owned-message handlers call [`Payload::take_message`] and view
+    /// handlers call `Payload::take_view`, so that each reuses a decode an
+    /// interceptor may already have cached.
     fn call_erased(
         &self,
         ctx: RequestContext,
@@ -127,33 +128,33 @@ pub(crate) type StreamingHandlerResult =
 
 /// Type-erased server-streaming handler for use in the router.
 pub(crate) trait ErasedStreamingHandler: Send + Sync {
-    /// Handle a streaming request with raw bytes and specified codec format.
+    /// Handle a server-streaming request in the specified codec format.
     fn call_erased(
         &self,
         ctx: RequestContext,
-        request: Bytes,
+        request: crate::Payload,
         format: CodecFormat,
     ) -> StreamingHandlerResult;
 }
 
 /// Type-erased client-streaming handler for use in the router.
 pub(crate) trait ErasedClientStreamingHandler: Send + Sync {
-    /// Handle a client streaming request with a stream of raw message bytes.
+    /// Handle a client streaming request with a stream of message payloads.
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> BoxFuture<'static, Result<EncodedResponse, ConnectError>>;
 }
 
 /// Type-erased bidi-streaming handler for use in the router.
 pub(crate) trait ErasedBidiStreamingHandler: Send + Sync {
-    /// Handle a bidi streaming request with a stream of raw message bytes.
+    /// Handle a bidi streaming request with a stream of message payloads.
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> StreamingHandlerResult;
 }
@@ -411,12 +412,12 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        request: Bytes,
+        request: crate::Payload,
         format: CodecFormat,
     ) -> StreamingHandlerResult {
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            let req: Req = decode_request(&request, format, ctx.decode_options())?;
+            let req: Req = request.take_message()?;
             let resp = handler.call(ctx, req).await?;
             Ok(resp.map_body(|s| encode_body_stream(s, format)))
         })
@@ -523,19 +524,14 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> BoxFuture<'static, Result<EncodedResponse, ConnectError>> {
         use futures::StreamExt as _;
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            // The stream outlives this frame, so it owns its limits rather
-            // than borrowing them from `ctx`, which is moved into the call.
-            let options = ctx.decode_options().clone();
             let request_stream: ServiceStream<Req> =
-                Box::pin(requests.map(move |result| {
-                    result.and_then(|raw| decode_request(&raw, format, &options))
-                }));
+                Box::pin(requests.map(|result| result.and_then(crate::Payload::take_message)));
             handler
                 .call(ctx, request_stream)
                 .await?
@@ -652,19 +648,14 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> StreamingHandlerResult {
         use futures::StreamExt as _;
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            // The stream outlives this frame, so it owns its limits rather
-            // than borrowing them from `ctx`, which is moved into the call.
-            let options = ctx.decode_options().clone();
             let request_stream: ServiceStream<Req> =
-                Box::pin(requests.map(move |result| {
-                    result.and_then(|raw| decode_request(&raw, format, &options))
-                }));
+                Box::pin(requests.map(|result| result.and_then(crate::Payload::take_message)));
             let resp = handler.call(ctx, request_stream).await?;
             Ok(resp.map_body(|s| encode_body_stream(s, format)))
         })
@@ -852,12 +843,9 @@ where
     ) -> BoxFuture<'static, Result<EncodedResponse, ConnectError>> {
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            // The cache stores owned messages, not views, so it can't help
-            // here. `encoded()` is the wire bytes — a cheap `Bytes` clone
-            // unless an interceptor replaced the body, in which case it
-            // re-encodes the replacement.
-            let req =
-                decode_request_view::<ReqView>(request.encoded()?, format, ctx.decode_options())?;
+            // Reuses the view an interceptor decoded with
+            // `RequestContext::reflect_request`, if any.
+            let req = request.take_view::<ReqView>()?;
             handler.call(ctx, req, format).await
         })
     }
@@ -968,12 +956,12 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        request: Bytes,
+        request: crate::Payload,
         format: CodecFormat,
     ) -> StreamingHandlerResult {
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            let req = decode_request_view::<ReqView>(request, format, ctx.decode_options())?;
+            let req = request.take_view::<ReqView>()?;
             let resp = handler.call(ctx, req).await?;
             Ok(resp.map_body(|s| encode_body_stream(s, format)))
         })
@@ -1076,19 +1064,15 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> BoxFuture<'static, Result<EncodedResponse, ConnectError>> {
         use futures::StreamExt as _;
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            // The stream outlives this frame, so it owns its limits rather
-            // than borrowing them from `ctx`, which is moved into the call.
-            let options = ctx.decode_options().clone();
-            let request_stream: ServiceStream<OwnedView<ReqView>> =
-                Box::pin(requests.map(move |result| {
-                    result.and_then(|raw| decode_request_view::<ReqView>(raw, format, &options))
-                }));
+            let request_stream: ServiceStream<OwnedView<ReqView>> = Box::pin(
+                requests.map(|result| result.and_then(crate::Payload::take_view::<ReqView>)),
+            );
             handler.call(ctx, request_stream, format).await
         })
     }
@@ -1199,19 +1183,15 @@ where
     fn call_erased(
         &self,
         ctx: RequestContext,
-        requests: BoxStream<Result<Bytes, ConnectError>>,
+        requests: crate::dispatcher::RequestStream,
         format: CodecFormat,
     ) -> StreamingHandlerResult {
         use futures::StreamExt as _;
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            // The stream outlives this frame, so it owns its limits rather
-            // than borrowing them from `ctx`, which is moved into the call.
-            let options = ctx.decode_options().clone();
-            let request_stream: ServiceStream<OwnedView<ReqView>> =
-                Box::pin(requests.map(move |result| {
-                    result.and_then(|raw| decode_request_view::<ReqView>(raw, format, &options))
-                }));
+            let request_stream: ServiceStream<OwnedView<ReqView>> = Box::pin(
+                requests.map(|result| result.and_then(crate::Payload::take_view::<ReqView>)),
+            );
             let resp = handler.call(ctx, request_stream).await?;
             Ok(resp.map_body(|s| encode_body_stream(s, format)))
         })

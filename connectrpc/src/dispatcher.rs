@@ -17,8 +17,6 @@
 //! / bidi-streaming) to select the correct body-processing path, then call
 //! the handler once the body is ready.
 
-use bytes::Bytes;
-
 use crate::codec::CodecFormat;
 use crate::error::ConnectError;
 use crate::handler::BoxFuture;
@@ -169,8 +167,9 @@ pub type UnaryResult = BoxFuture<'static, Result<EncodedResponse, ConnectError>>
 pub type StreamingResult =
     BoxFuture<'static, Result<crate::response::Response<EncodedStream>, ConnectError>>;
 
-/// A stream of raw request message bytes (client-streaming / bidi input).
-pub type RequestStream = BoxStream<Result<Bytes, ConnectError>>;
+/// A stream of request message [`Payload`]s (client-streaming / bidi
+/// input).
+pub type RequestStream = BoxStream<Result<Payload, ConnectError>>;
 
 /// Method-path-to-handler dispatch.
 ///
@@ -203,14 +202,12 @@ pub trait Dispatcher: Send + Sync + 'static {
     /// the concrete request type, invokes the handler, and encodes the
     /// response.
     ///
-    /// The `request` is a [`Payload`] rather than raw `Bytes` so a
-    /// dispatcher backing an owned-message handler can call
-    /// [`Payload::take_message`] and reuse the decode an interceptor may
-    /// already have cached, instead of decoding the same bytes twice.
-    /// Dispatchers backing zero-copy view handlers call
-    /// [`Payload::encoded`] to recover the (post-replacement) wire bytes
-    /// — the cache stores owned messages, not views, so it cannot help
-    /// the view path.
+    /// The `request` is a [`Payload`] rather than raw `Bytes` so that the
+    /// dispatcher reuses a decode an interceptor may already have cached,
+    /// instead of decoding the same bytes twice: [`Payload::take_message`]
+    /// for owned-message handlers, and the view `reflect_request` cached for
+    /// view handlers. The streaming methods take [`Payload`]s for the same
+    /// reason.
     fn call_unary(
         &self,
         path: &str,
@@ -226,7 +223,7 @@ pub trait Dispatcher: Send + Sync + 'static {
         &self,
         path: &str,
         ctx: RequestContext,
-        request: Bytes,
+        request: Payload,
         format: CodecFormat,
     ) -> StreamingResult;
 
@@ -325,7 +322,7 @@ impl<A: Dispatcher, B: Dispatcher> Dispatcher for Chain<A, B> {
         &self,
         path: &str,
         ctx: RequestContext,
-        request: Bytes,
+        request: Payload,
         format: CodecFormat,
     ) -> StreamingResult {
         if self.0.lookup(path).is_some() {
@@ -380,19 +377,34 @@ pub mod codegen {
 
     use buffa::Message;
     use buffa::view::OwnedView;
-    use bytes::Bytes;
     use futures::Stream;
     use futures::StreamExt;
 
     use crate::codec::CodecFormat;
     use crate::codec::JsonDeserialize;
     use crate::error::ConnectError;
-    use crate::handler::BoxStream;
 
     // Re-exports that generated code needs direct access to.
     pub use crate::handler::BoxFuture;
     pub use crate::handler::decode_borrowed_request_view;
     pub use crate::handler::request_proto_bytes;
+
+    /// The request view an interceptor decoded with
+    /// `RequestContext::reflect_request`, or a new decode of the request.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` if the request has to be decoded and doesn't
+    /// decode as `V`.
+    pub fn take_request_view<V>(
+        request: crate::Payload,
+    ) -> Result<buffa::view::OwnedView<V>, crate::ConnectError>
+    where
+        V: buffa::view::MessageView<'static> + Send + Sync + 'static,
+        V::Owned: buffa::Message + crate::codec::JsonDeserialize,
+    {
+        request.take_view()
+    }
     pub use crate::response::EncodedResponse;
 
     pub use super::MethodDescriptor;
@@ -457,30 +469,25 @@ pub mod codegen {
         Box::pin(requests.map(|r| r.map(crate::StreamMessage::from_owned_view)))
     }
 
-    /// Map a stream of raw request bytes into typed
-    /// [`StreamMessage`](crate::StreamMessage) items.
+    /// Map a stream of request payloads into typed
+    /// [`StreamMessage`](crate::StreamMessage) items, reusing each view an
+    /// interceptor decoded with `RequestContext::reflect_request`.
     ///
     /// Used by generated `call_client_streaming` and `call_bidi_streaming`
-    /// arms; the per-item decode is the same normalize-then-decode used on
-    /// the unary paths.
-    ///
-    /// Takes the limits by value because the returned stream outlives the
-    /// caller's frame; generated arms pass `ctx.decode_options().clone()`
-    /// before `ctx` is moved into the handler call.
+    /// arms. Each payload carries its own format and decode limits, so
+    /// `format` and `options` are unused; they stay for generated code.
     pub fn decode_message_request_stream<M>(
-        requests: BoxStream<Result<Bytes, ConnectError>>,
-        format: CodecFormat,
-        options: buffa::DecodeOptions,
+        requests: super::RequestStream,
+        _format: CodecFormat,
+        _options: buffa::DecodeOptions,
     ) -> crate::ServiceStream<crate::StreamMessage<M>>
     where
         M: crate::HasMessageView + JsonDeserialize + 'static,
-        M::View<'static>: 'static,
+        M::View<'static>: Send + Sync + 'static,
     {
-        Box::pin(requests.map(move |r| {
-            r.and_then(|raw| {
-                crate::handler::decode_request_view::<M::View<'static>>(raw, format, &options)
-            })
-            .map(crate::StreamMessage::from_owned_view)
+        Box::pin(requests.map(|r| {
+            r.and_then(crate::Payload::take_view::<M::View<'static>>)
+                .map(crate::StreamMessage::from_owned_view)
         }))
     }
 }

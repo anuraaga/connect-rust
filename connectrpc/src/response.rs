@@ -290,24 +290,22 @@ impl RequestContext {
     /// `connectrpc-codegen`. An interceptor that lets requests with `None`
     /// through leaves those methods unchecked.
     ///
-    /// The decoded message is cached in the payload, and handlers that take
-    /// owned messages reuse it. Generated handlers read views, so they
-    /// decode the request again. Use vtable reflection
-    /// (`generate_reflection_vtable`), since bridge reflection also
-    /// re-encodes the message on every call.
+    /// The request is decoded as a zero-copy view and cached in the
+    /// payload. Handlers use it instead of decoding the request again: view
+    /// handlers take the view, and owned-message handlers convert it.
     ///
     /// # Errors
     ///
     /// - [`InvalidArgument`](crate::ErrorCode::InvalidArgument) if the
     ///   payload doesn't decode as the request type.
     /// - [`Internal`](crate::ErrorCode::Internal) if the payload was already
-    ///   decoded as, or replaced with, a different type.
+    ///   viewed as a different type.
     #[cfg(feature = "reflect")]
     #[cfg_attr(docsrs, doc(cfg(feature = "reflect")))]
     pub fn reflect_request<'a>(
         &self,
         payload: &'a crate::Payload,
-    ) -> Option<Result<crate::reflect::ReflectCow<'a>, crate::ConnectError>> {
+    ) -> Option<Result<&'a dyn crate::reflect::ReflectMessage, crate::ConnectError>> {
         self.request_type
             .map(|request_type| request_type.reflect(payload))
     }
@@ -318,20 +316,20 @@ impl RequestContext {
     /// response stream.
     ///
     /// The server has already encoded the response, so this decodes it
-    /// again, under the default decode limits.
+    /// again as a view, under the default decode limits.
     ///
     /// # Errors
     ///
     /// [`Internal`](crate::ErrorCode::Internal) if the payload doesn't decode
-    /// as the response type, or was already decoded as, or replaced with, a
-    /// different type. It's `Internal` because the server, not the client,
-    /// produced the response.
+    /// as the response type, or was already viewed as a different type.
+    /// It's `Internal` because the server, not the client, produced the
+    /// response.
     #[cfg(feature = "reflect")]
     #[cfg_attr(docsrs, doc(cfg(feature = "reflect")))]
     pub fn reflect_response<'a>(
         &self,
         payload: &'a crate::Payload,
-    ) -> Option<Result<crate::reflect::ReflectCow<'a>, crate::ConnectError>> {
+    ) -> Option<Result<&'a dyn crate::reflect::ReflectMessage, crate::ConnectError>> {
         let reflected = self.response_type?.reflect(payload);
         Some(reflected.map_err(|error| match error.code {
             crate::ErrorCode::InvalidArgument => {

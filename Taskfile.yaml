@@ -483,6 +483,12 @@ tasks:
     cmds:
       - cargo run --release --manifest-path benches/rpc-grpc-rust/Cargo.toml --bin client_bench ${GRPC_RUST_PROTOC_DIR:+--no-default-features} -- --quick {{.CLI_ARGS}}
 
+  tests:reflect:generate:
+    desc: Regenerate the reflection test crate's Rust code from protos
+    dir: "{{.ROOT_DIR}}/tests/reflect"
+    cmds:
+      - buf generate
+
   bench:generate:
     desc: Regenerate benchmark Rust code from protos
     dir: "{{.ROOT_DIR}}/benches/rpc"
@@ -503,6 +509,7 @@ tasks:
       - task: example:multiservice:generate
       - task: conformance:generate
       - task: bench:generate
+      - task: tests:reflect:generate
       - task: connectrpc-health:generate
       - task: connectrpc-reflection:generate
       - task: connectrpc-types:generate
