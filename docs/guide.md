@@ -80,6 +80,7 @@ The runtime is feature-gated so you only pay for what you use:
 | `server-tls` | no | TLS for the built-in server |
 | `tls` | no | Convenience alias for both `server-tls` + `client-tls` |
 | `axum` | no | Axum integration (`Router::into_axum_service`, `Router::into_axum_router`) |
+| `reflect` | no | `RequestContext::reflect_request` and `reflect_response`, for interceptors that read messages through buffa reflection — see [Reading messages without knowing their type](#reading-messages-without-knowing-their-type). Unrelated to `connectrpc-reflection` (server reflection) |
 
 Common combinations:
 
@@ -1244,6 +1245,42 @@ async fn intercept_unary(
     next.run(req).await
 }
 ```
+
+### Reading messages without knowing their type
+
+An interceptor that covers many methods, such as a validator, can't name
+each request type. With the `reflect` feature,
+`ctx.reflect_request(&payload)` decodes the request as the method's type
+and returns a buffa reflection handle:
+
+```rust,ignore
+async fn intercept_unary(
+    &self,
+    req: UnaryRequest,
+    next: Next<'_>,
+) -> Result<UnaryResponse, ConnectError> {
+    if let Some(message) = req.ctx.reflect_request(&req.payload) {
+        // A `connectrpc::reflect::ReflectCow`, which derefs to
+        // `dyn ReflectMessage`.
+        self.check(&*message?)?;
+    }
+    next.run(req).await
+}
+```
+
+`ctx.reflect_response(&payload)` does the same for the response in
+`UnaryResponse::body`, or for each item of a response stream.
+
+Both return `None` if code generation didn't record the message type.
+`connectrpc-build` records the types it generates with buffa reflection
+(`generate_reflection`); for other types, such as extern-mapped ones or
+`protoc-gen-connect-rust` output, see the `reflect_all_message_types` option.
+If your interceptor lets messages with `None` through, those methods go
+unchecked. To unit-test an interceptor, attach types to a context with
+`RequestContext::with_request_type` and `with_response_type`.
+
+Use vtable reflection (`generate_reflection_vtable`), since bridge reflection
+re-encodes the message on every call.
 
 ### Short-circuiting and re-running
 

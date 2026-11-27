@@ -30,6 +30,7 @@ use crate::handler::ViewBidiStreamingHandler;
 use crate::handler::ViewClientStreamingHandler;
 use crate::handler::ViewHandler;
 use crate::handler::ViewStreamingHandler;
+use crate::reflect::MessageType;
 use crate::spec::IdempotencyLevel;
 use crate::spec::Spec;
 
@@ -89,6 +90,8 @@ struct RegisteredMethod {
     method: Method,
     spec: Option<Spec>,
     limits: Option<crate::Limits>,
+    request_type: Option<MessageType>,
+    response_type: Option<MessageType>,
 }
 
 impl From<Method> for RegisteredMethod {
@@ -97,6 +100,8 @@ impl From<Method> for RegisteredMethod {
             method,
             spec: None,
             limits: None,
+            request_type: None,
+            response_type: None,
         }
     }
 }
@@ -726,6 +731,53 @@ impl Router {
         self
     }
 
+    /// Record the request type of the route registered at `procedure`, for
+    /// `RequestContext::reflect_request`. `procedure` may carry its leading
+    /// slash, as with [`with_route_limits`](Self::with_route_limits).
+    /// Re-registering the route under
+    /// [`allow_overrides`](Self::allow_overrides) clears it.
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic if no route is registered at `procedure`.
+    /// Release builds leave the router unchanged.
+    #[must_use]
+    pub fn with_request_type(mut self, procedure: &str, message_type: MessageType) -> Self {
+        if let Some(m) = self.route_mut("with_request_type", procedure) {
+            m.request_type = Some(message_type);
+        }
+        self
+    }
+
+    /// Record the response type of the route registered at `procedure`, for
+    /// `RequestContext::reflect_response`. Works like
+    /// [`with_request_type`](Self::with_request_type).
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic if no route is registered at `procedure`.
+    /// Release builds leave the router unchanged.
+    #[must_use]
+    pub fn with_response_type(mut self, procedure: &str, message_type: MessageType) -> Self {
+        if let Some(m) = self.route_mut("with_response_type", procedure) {
+            m.response_type = Some(message_type);
+        }
+        self
+    }
+
+    /// The route registered at `procedure`, for the `with_*_type` methods.
+    /// Debug builds panic if there is none.
+    fn route_mut(&mut self, method: &str, procedure: &str) -> Option<&mut RegisteredMethod> {
+        let key = procedure.strip_prefix('/').unwrap_or(procedure);
+        let route = self.methods.get_mut(key);
+        debug_assert!(
+            route.is_some(),
+            "Router::{method}: no route registered at {key:?} — \
+             call the matching `route_*` first"
+        );
+        route
+    }
+
     /// Get all registered method paths.
     pub fn methods(&self) -> impl Iterator<Item = &str> {
         self.methods.keys().map(String::as_str)
@@ -755,6 +807,8 @@ impl crate::dispatcher::Dispatcher for Router {
         };
         desc.spec = m.spec;
         desc.limits = m.limits;
+        desc.request_type = m.request_type;
+        desc.response_type = m.response_type;
         Some(desc)
     }
 
@@ -1103,5 +1157,13 @@ mod tests {
     #[should_panic(expected = "Router::with_route_limits: no route registered")]
     fn with_route_limits_without_route_panics() {
         let _ = Router::new().with_route_limits("/test.Svc/Missing", crate::Limits::default());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "Router::with_request_type: no route registered")]
+    fn with_request_type_without_route_panics_in_debug() {
+        let message_type = MessageType::of::<buffa_types::Empty>();
+        let _ = Router::new().with_request_type("/test.Svc/Missing", message_type);
     }
 }

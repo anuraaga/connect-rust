@@ -1818,7 +1818,7 @@ where
                 let response = handle_grpc_unary_request(
                     &*dispatcher,
                     &path,
-                    desc.spec,
+                    Some(desc),
                     req,
                     rp.protocol,
                     rp.codec_format,
@@ -2106,7 +2106,7 @@ where
     let ctx = RequestContext::new(metadata.headers)
         .with_deadline(deadline)
         .with_extensions(extensions)
-        .with_spec(desc.spec)
+        .with_method(Some(desc))
         .with_protocol(Some(Protocol::Connect))
         // The leading slash was stripped for the Dispatcher::lookup key;
         // restore it so RequestContext::path() matches http::Uri::path()
@@ -2207,7 +2207,7 @@ fn response_head(
 async fn handle_grpc_unary_request<D, B>(
     dispatcher: &D,
     path: &str,
-    spec: Option<crate::spec::Spec>,
+    method: Option<MethodDescriptor>,
     req: Request<B>,
     protocol: Protocol,
     codec_format: CodecFormat,
@@ -2362,7 +2362,7 @@ where
     let ctx = RequestContext::new(metadata.headers)
         .with_deadline(deadline)
         .with_extensions(extensions)
-        .with_spec(spec)
+        .with_method(method)
         .with_protocol(Some(protocol))
         .with_path(["/", path].concat())
         .with_decode_options(limits.decode_options());
@@ -2532,7 +2532,7 @@ where
         return handle_bidi_streaming_request(
             dispatcher,
             path,
-            method_desc.and_then(|d| d.spec),
+            method_desc,
             metadata,
             body,
             extensions,
@@ -2552,7 +2552,7 @@ where
         return handle_client_streaming_request(
             dispatcher,
             path,
-            method_desc.and_then(|d| d.spec),
+            method_desc,
             metadata,
             body,
             extensions,
@@ -2665,7 +2665,7 @@ where
     let ctx = RequestContext::new(metadata.headers)
         .with_deadline(deadline)
         .with_extensions(extensions)
-        .with_spec(method_desc.and_then(|d| d.spec))
+        .with_method(method_desc)
         .with_protocol(Some(protocol))
         .with_path(["/", path].concat())
         .with_decode_options(limits.decode_options());
@@ -2759,7 +2759,7 @@ where
 async fn handle_client_streaming_request<D, B>(
     dispatcher: &D,
     path: &str,
-    spec: Option<crate::spec::Spec>,
+    method: Option<MethodDescriptor>,
     metadata: RequestMetadata,
     body: B,
     extensions: http::Extensions,
@@ -2788,7 +2788,7 @@ where
     let ctx = RequestContext::new(metadata.headers)
         .with_deadline(deadline)
         .with_extensions(extensions)
-        .with_spec(spec)
+        .with_method(method)
         .with_protocol(Some(protocol))
         .with_path(["/", path].concat())
         .with_decode_options(limits.decode_options());
@@ -3174,7 +3174,7 @@ impl Drained {
 async fn handle_bidi_streaming_request<D, B>(
     dispatcher: &D,
     path: &str,
-    spec: Option<crate::spec::Spec>,
+    method: Option<MethodDescriptor>,
     metadata: RequestMetadata,
     body: B,
     extensions: http::Extensions,
@@ -3205,7 +3205,7 @@ where
     let ctx = RequestContext::new(metadata.headers)
         .with_deadline(deadline)
         .with_extensions(extensions)
-        .with_spec(spec)
+        .with_method(method)
         .with_protocol(Some(protocol))
         .with_path(["/", path].concat())
         .with_decode_options(limits.decode_options());
@@ -7555,5 +7555,257 @@ mod intercept_head_tests {
         .expect("dispatch should succeed");
 
         assert_eq!(*seen.lock().unwrap(), Some("alice"));
+    }
+}
+
+/// Tests `reflect_request` and `reflect_response` on every dispatch path that
+/// builds a context from a method's descriptor.
+#[cfg(all(test, feature = "reflect"))]
+mod reflect_message_tests {
+    use std::sync::Mutex;
+
+    use buffa_types::google::protobuf::{StringValue, UInt32Value};
+
+    use super::*;
+    use crate::envelope::Envelope;
+    use crate::interceptor::{
+        Interceptor, Next, NextStream, PayloadStream, StreamRequest, StreamResponse, UnaryRequest,
+        UnaryResponse,
+    };
+    use crate::reflect::{MessageType, ReflectCow};
+
+    type Reflect = for<'a> fn(
+        &RequestContext,
+        &'a crate::Payload,
+    ) -> Option<Result<ReflectCow<'a>, ConnectError>>;
+
+    /// Records what `reflect_request` and `reflect_response` returned for
+    /// each message, as `"<direction>: <type name>"`.
+    #[derive(Clone)]
+    struct Recorder(Arc<Mutex<Vec<String>>>);
+
+    impl Recorder {
+        fn record(
+            &self,
+            direction: &str,
+            reflect: Reflect,
+            ctx: &RequestContext,
+            payload: &crate::Payload,
+        ) {
+            let result = match reflect(ctx, payload) {
+                None => "none".to_owned(),
+                Some(Ok(message)) => message.message_descriptor().full_name().to_owned(),
+                Some(Err(error)) => format!("error: {}", error.code.as_str()),
+            };
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{direction}: {result}"));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Interceptor for Recorder {
+        async fn intercept_unary(
+            &self,
+            req: UnaryRequest,
+            next: Next<'_>,
+        ) -> Result<UnaryResponse, ConnectError> {
+            let ctx = req.ctx.clone();
+            self.record(
+                "request",
+                RequestContext::reflect_request,
+                &ctx,
+                &req.payload,
+            );
+            let response = next.run(req).await?;
+            self.record(
+                "response",
+                RequestContext::reflect_response,
+                &ctx,
+                &response.body,
+            );
+            Ok(response)
+        }
+
+        async fn intercept_streaming(
+            &self,
+            req: StreamRequest,
+            inbound: PayloadStream,
+            next: NextStream<'_>,
+        ) -> Result<StreamResponse, ConnectError> {
+            let (recorder, ctx) = (self.clone(), req.ctx.clone());
+            let inbound = inbound.map(move |payload| {
+                if let Ok(payload) = &payload {
+                    recorder.record("request", RequestContext::reflect_request, &ctx, payload);
+                }
+                payload
+            });
+            let (recorder, ctx) = (self.clone(), req.ctx.clone());
+            let response = next.run(req, Box::pin(inbound)).await?;
+            Ok(response.map_body(|outbound| -> PayloadStream {
+                Box::pin(outbound.map(move |payload| {
+                    if let Ok(payload) = &payload {
+                        recorder.record(
+                            "response",
+                            RequestContext::reflect_response,
+                            &ctx,
+                            payload,
+                        );
+                    }
+                    payload
+                }))
+            }))
+        }
+    }
+
+    /// The response to `req`: its length.
+    fn length(req: &StringValue) -> UInt32Value {
+        UInt32Value {
+            value: u32::try_from(req.value.len()).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn router() -> Arc<Router> {
+        let unary = || {
+            crate::handler_fn(|_ctx: RequestContext, req: StringValue| async move {
+                crate::Response::ok(length(&req))
+            })
+        };
+        let server_stream = crate::handler::streaming_handler_fn(
+            |_ctx: RequestContext, req: StringValue| async move {
+                crate::Response::stream_ok(futures::stream::iter([Ok(length(&req))]))
+            },
+        );
+        let client_stream = crate::handler::client_streaming_handler_fn(
+            |_ctx: RequestContext, mut requests: crate::ServiceStream<StringValue>| async move {
+                let mut count = 0;
+                while let Some(request) = requests.next().await {
+                    request?;
+                    count += 1;
+                }
+                crate::Response::ok(UInt32Value {
+                    value: count,
+                    ..Default::default()
+                })
+            },
+        );
+        let bidi_stream = crate::handler::bidi_streaming_handler_fn(
+            |_ctx: RequestContext, requests: crate::ServiceStream<StringValue>| async move {
+                let responses = requests.map(|request| request.map(|request| length(&request)));
+                crate::Response::ok(Box::pin(responses) as crate::ServiceStream<UInt32Value>)
+            },
+        );
+        let request = MessageType::of::<StringValue>;
+        let response = MessageType::of::<UInt32Value>;
+        Arc::new(
+            Router::new()
+                .route("svc", "Unary", unary())
+                .with_request_type("/svc/Unary", request())
+                .with_response_type("/svc/Unary", response())
+                .route("svc", "Plain", unary())
+                .route_server_stream("svc", "Stream", server_stream)
+                .with_request_type("svc/Stream", request())
+                .with_response_type("svc/Stream", response())
+                .route_client_stream::<_, StringValue, UInt32Value>("svc", "Upload", client_stream)
+                .with_request_type("svc/Upload", request())
+                .with_response_type("svc/Upload", response())
+                .route_bidi_stream::<_, StringValue, UInt32Value>("svc", "Chat", bidi_stream)
+                .with_request_type("svc/Chat", request())
+                .with_response_type("svc/Chat", response()),
+        )
+    }
+
+    fn message() -> Bytes {
+        crate::codec::encode_proto(&StringValue {
+            value: "hi".into(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn enveloped(message: Bytes) -> Bytes {
+        Envelope::data(message).encode()
+    }
+
+    /// Sends `body` to `path` and returns what the interceptor recorded.
+    async fn reflected(path: &str, content_type: &str, body: Bytes) -> Vec<String> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let interceptors: Vec<Arc<dyn Interceptor>> = vec![Arc::new(Recorder(Arc::clone(&seen)))];
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Full::new(body))
+            .unwrap();
+        let response = handle_request(
+            router(),
+            req,
+            Limits::default(),
+            Arc::new(CompressionRegistry::new()),
+            &CompressionPolicy::default(),
+            &DeadlinePolicy::new(),
+            &interceptors,
+        )
+        .await;
+        // Streamed messages are read while the response body is polled.
+        if let Ok(response) = response {
+            response.into_body().collect().await.unwrap();
+        }
+        seen.lock().unwrap().clone()
+    }
+
+    const REQUEST: &str = "request: google.protobuf.StringValue";
+    const RESPONSE: &str = "response: google.protobuf.UInt32Value";
+
+    #[tokio::test]
+    async fn connect_unary() {
+        let seen = reflected("/svc/Unary", "application/proto", message()).await;
+        assert_eq!(seen, [REQUEST, RESPONSE]);
+    }
+
+    #[tokio::test]
+    async fn grpc_unary() {
+        let seen = reflected("/svc/Unary", "application/grpc", enveloped(message())).await;
+        assert_eq!(seen, [REQUEST, RESPONSE]);
+    }
+
+    #[tokio::test]
+    async fn server_streaming() {
+        let body = enveloped(message());
+        let seen = reflected("/svc/Stream", "application/connect+proto", body).await;
+        assert_eq!(seen, [REQUEST, RESPONSE]);
+    }
+
+    #[tokio::test]
+    async fn client_streaming_reflects_each_message() {
+        let body = [enveloped(message()), enveloped(message())].concat();
+        let seen = reflected("/svc/Upload", "application/connect+proto", body.into()).await;
+        assert_eq!(seen, [REQUEST, REQUEST, RESPONSE]);
+    }
+
+    #[tokio::test]
+    async fn bidi_streaming() {
+        let body = [enveloped(message()), enveloped(message())].concat();
+        let seen = reflected("/svc/Chat", "application/connect+proto", body.into()).await;
+        assert_eq!(seen, [REQUEST, RESPONSE, REQUEST, RESPONSE]);
+    }
+
+    #[tokio::test]
+    async fn route_without_message_types_is_none() {
+        let seen = reflected("/svc/Plain", "application/proto", message()).await;
+        assert_eq!(seen, ["request: none", "response: none"]);
+    }
+
+    #[tokio::test]
+    async fn malformed_request_is_invalid_argument() {
+        let seen = reflected(
+            "/svc/Unary",
+            "application/proto",
+            Bytes::from_static(&[0xff]),
+        )
+        .await;
+        assert_eq!(seen, ["request: error: invalid_argument"]);
     }
 }

@@ -169,6 +169,7 @@
 //! | `server` | ✗ | Standalone hyper-based server |
 //! | `server-tls` | ✗ | TLS for the built-in server |
 //! | `tls` | ✗ | Convenience: `server-tls` + `client-tls` |
+//! | `reflect` | ✗ | `RequestContext::reflect_request` and `reflect_response`, which read messages through buffa reflection; unrelated to `connectrpc-reflection` (server reflection) |
 //! | `axum` | ✗ | Axum integration (`Router::into_axum_service`); the `connectrpc::axum` module also needs `server`, and `serve_tls` needs `server-tls` |
 
 #![deny(unsafe_code)]
@@ -214,6 +215,7 @@ pub mod handler;
 pub mod interceptor;
 pub mod payload;
 pub mod protocol;
+pub mod reflect;
 pub mod request;
 pub mod response;
 pub mod router;

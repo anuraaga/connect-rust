@@ -24,6 +24,7 @@ use crate::error::ConnectError;
 use crate::handler::BoxFuture;
 use crate::handler::BoxStream;
 use crate::payload::Payload;
+use crate::reflect::MessageType;
 use crate::response::{EncodedResponse, EncodedStream, RequestContext};
 use crate::router::MethodKind;
 use crate::spec::Spec;
@@ -66,6 +67,10 @@ pub struct MethodDescriptor {
     /// [`Router::with_route_limits`](crate::Router::with_route_limits);
     /// generated `FooServiceServer<T>` dispatchers always report `None`.
     pub limits: Option<crate::Limits>,
+    /// The request message type, when recorded.
+    pub(crate) request_type: Option<MessageType>,
+    /// The response message type, when recorded.
+    pub(crate) response_type: Option<MessageType>,
 }
 
 impl MethodDescriptor {
@@ -102,6 +107,8 @@ impl MethodDescriptor {
             idempotent: false,
             spec: None,
             limits: None,
+            request_type: None,
+            response_type: None,
         }
     }
 
@@ -132,6 +139,22 @@ impl MethodDescriptor {
     #[must_use]
     pub fn with_limits(mut self, limits: crate::Limits) -> Self {
         self.limits = Some(limits);
+        self
+    }
+
+    /// Record the method's request type, for
+    /// `RequestContext::reflect_request`. Returns `self` for chaining.
+    #[must_use]
+    pub const fn with_request_type(mut self, message_type: MessageType) -> Self {
+        self.request_type = Some(message_type);
+        self
+    }
+
+    /// Record the method's response type, for
+    /// `RequestContext::reflect_response`. Returns `self` for chaining.
+    #[must_use]
+    pub const fn with_response_type(mut self, message_type: MessageType) -> Self {
+        self.response_type = Some(message_type);
         self
     }
 }

@@ -112,6 +112,25 @@ pub struct Options {
     /// that feed one crate and cover the same protos — each run emits its
     /// own copy of the impls (E0119).
     pub encodable_impls: EncodableImpls,
+
+    /// Record every method's request and response types, so that
+    /// interceptors can read them with connectrpc's
+    /// `RequestContext::reflect_request` and `reflect_response` (default:
+    /// `false`, plugin opt `reflect_all_message_types`).
+    ///
+    /// By default, [`generate_files`] records a message type only if it
+    /// generates the type with buffa reflection, and neither
+    /// `gate_reflect_on_crate_feature` nor `gate_impls_on_crate_features` is
+    /// set. It doesn't record extern-mapped types, or any type in
+    /// `protoc-gen-connect-rust` output, since buffa generates those
+    /// messages separately. Reading them returns `None`.
+    ///
+    /// Turn this on to record those types too. Every request and response
+    /// type must then implement buffa's `Reflectable`; for the well-known
+    /// types, enable `buffa-types`' `reflect` feature. This applies even if
+    /// your crate doesn't enable connectrpc's `reflect` feature, since a
+    /// crate that depends on yours can enable it.
+    pub reflect_all_message_types: bool,
 }
 
 /// Which messages get generated `::connectrpc::Encodable` view impl
@@ -137,6 +156,7 @@ impl Default for Options {
             gate_client_feature: false,
             client_feature_name: "client".into(),
             encodable_impls: EncodableImpls::default(),
+            reflect_all_message_types: false,
         }
     }
 }
@@ -297,7 +317,8 @@ pub fn generate_files(
     let mut files = buffa_codegen::generate(proto_file, file_to_generate, &config)
         .map_err(|e| anyhow::anyhow!("buffa-codegen failed: {e}"))?;
 
-    let resolver = TypeResolver::new(proto_file, file_to_generate, &config, false);
+    let resolver = TypeResolver::new(proto_file, file_to_generate, &config, false)
+        .with_reflect_all_message_types(options.reflect_all_message_types);
     let client_feature_name = options.client_feature_name()?;
     let service_files = emit_service_files(
         proto_file,
@@ -444,7 +465,8 @@ pub fn generate_services(
     use std::collections::BTreeMap;
 
     let config = options.to_buffa_config();
-    let resolver = TypeResolver::new(proto_file, file_to_generate, &config, true);
+    let resolver = TypeResolver::new(proto_file, file_to_generate, &config, true)
+        .with_reflect_all_message_types(options.reflect_all_message_types);
     let client_feature_name = options.client_feature_name()?;
     let mut files = emit_service_files(
         proto_file,
@@ -596,6 +618,9 @@ pub fn generate_services(
 ///   struct and its `impl` block with `#[cfg(feature = "client")]`.
 /// - `gate_client_feature=<name>` — same gate, but use `<name>` as the
 ///   Cargo feature instead of `client`.
+/// - `reflect_all_message_types` — record every method's request and
+///   response types, including ones generated elsewhere. See
+///   [`Options::reflect_all_message_types`].
 /// - `encodable_impls=all_messages` — emit the `::connectrpc::Encodable`
 ///   view impl pair for every message defined in each targeted proto, not
 ///   only for RPC output types, and emit a companion file even for protos
@@ -712,6 +737,7 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                     "no_json" => options.buffa.generate_json = false,
                     "no_register_fn" => options.buffa.emit_register_fn = false,
                     "gate_client_feature" => options.gate_client_feature = true,
+                    "reflect_all_message_types" => options.reflect_all_message_types = true,
                     _ => {
                         return Err(anyhow::anyhow!(
                             "unknown plugin option: {opt:?}. Supported: \
@@ -720,7 +746,7 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                              {mem}=<bytes|unlimited>, \
                              file_per_package, strict_utf8_mapping, no_json, \
                              no_register_fn, gate_client_feature, \
-                             gate_client_feature=<name>",
+                             gate_client_feature=<name>, reflect_all_message_types",
                             mem = buffa_codegen::ELEMENT_MEMORY_LIMIT_OPT
                         ));
                     }
@@ -807,6 +833,9 @@ struct TypeResolver<'a> {
     /// message types via `extern_path` only. So it also tells the split
     /// layout (true) from the unified one.
     require_extern: bool,
+    /// Whether to record every message type; see
+    /// [`Options::reflect_all_message_types`].
+    reflect_all_message_types: bool,
 }
 
 impl<'a> TypeResolver<'a> {
@@ -823,7 +852,15 @@ impl<'a> TypeResolver<'a> {
                 config,
             ),
             require_extern,
+            reflect_all_message_types: false,
         }
+    }
+
+    /// Sets whether to record every message type; see
+    /// [`Options::reflect_all_message_types`].
+    fn with_reflect_all_message_types(mut self, enabled: bool) -> Self {
+        self.reflect_all_message_types = enabled;
+        self
     }
 
     /// Resolve a proto FQN (e.g. `.google.protobuf.Empty`) to a Rust type-path
@@ -880,6 +917,31 @@ impl<'a> TypeResolver<'a> {
     fn rust_type(&self, proto_fqn: &str, current_package: &str) -> Result<TokenStream> {
         let path = self.resolve_path(proto_fqn, current_package)?;
         Ok(rust_path_to_tokens(&path))
+    }
+
+    /// The message type to record, or `None` if it may not implement buffa's
+    /// `Reflectable`; see
+    /// [`Options::reflect_all_message_types`].
+    fn reflected_type(
+        &self,
+        proto_fqn: &str,
+        current_package: &str,
+    ) -> Result<Option<TokenStream>> {
+        let config = self.ctx.config;
+        let generated_here = !self.require_extern
+            && config.generate_reflection
+            && !config.gate_impls_on_crate_features
+            && !config.gate_reflect_on_crate_feature;
+        if !self.reflect_all_message_types && !generated_here {
+            return Ok(None);
+        }
+        let path = self.resolve_path(proto_fqn, current_package)?;
+        if !self.reflect_all_message_types
+            && (path.starts_with("::") || path.starts_with("crate::"))
+        {
+            return Ok(None);
+        }
+        Ok(Some(rust_path_to_tokens(&path)))
     }
 
     /// Resolve a proto FQN to its **view** Rust type-path tokens.
@@ -1864,12 +1926,22 @@ fn generate_service(
                 }
             };
 
-            quote! {
+            let input_fqn = m.input_type.as_deref().unwrap_or("");
+            let with_request_type = resolver
+                .reflected_type(input_fqn, package)?
+                .map(|ty| quote! { .with_request_type(#spec_const.procedure, ::connectrpc::reflect::MessageType::of::<#ty>()) });
+            let output_fqn = m.output_type.as_deref().unwrap_or("");
+            let with_response_type = resolver
+                .reflected_type(output_fqn, package)?
+                .map(|ty| quote! { .with_response_type(#spec_const.procedure, ::connectrpc::reflect::MessageType::of::<#ty>()) });
+            Ok(quote! {
                 #route_call
                 .with_spec(#spec_const)
-            }
+                #with_request_type
+                #with_response_type
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     // Generate client methods
     let client_methods: Vec<TokenStream> = service
@@ -2183,9 +2255,21 @@ fn generate_service_server(
             } else {
                 quote! { ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(#is_idempotent) }
             };
-            quote! { #method_name => ::std::option::Option::Some(#desc.with_spec(#spec_const)), }
+            let input_fqn = m.input_type.as_deref().unwrap_or("");
+            let with_request_type = resolver
+                .reflected_type(input_fqn, package)?
+                .map(|ty| quote! { .with_request_type(::connectrpc::reflect::MessageType::of::<#ty>()) });
+            let output_fqn = m.output_type.as_deref().unwrap_or("");
+            let with_response_type = resolver
+                .reflected_type(output_fqn, package)?
+                .map(|ty| quote! { .with_response_type(::connectrpc::reflect::MessageType::of::<#ty>()) });
+            Ok(quote! {
+                #method_name => ::std::option::Option::Some(
+                    #desc.with_spec(#spec_const) #with_request_type #with_response_type
+                ),
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     // Per-kind match arms for the four `call_*` methods.
     // Each `call_*` only includes arms for methods of the matching kind; other
@@ -4743,6 +4827,153 @@ mod tests {
         // Plugin path emits services only, so we can't observe the buffa
         // config directly — just make sure the option parses without error.
         generate(&request).expect("no_register_fn should be a recognized plugin option");
+    }
+
+    /// Which message types are recorded in the generated `register()` and
+    /// `FooServiceServer` dispatcher.
+    mod reflect_all_message_types {
+        use super::*;
+
+        const LOCAL: &str = ".example.v1.PingReq";
+        const WKT: &str = ".google.protobuf.Empty";
+
+        fn files(input: &str) -> Vec<FileDescriptorProto> {
+            let wkt = FileDescriptorProto {
+                name: Some("google/protobuf/empty.proto".into()),
+                package: Some("google.protobuf".into()),
+                message_type: vec![DescriptorProto {
+                    name: Some("Empty".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let svc = minimal_file(
+                Some("example.v1"),
+                input,
+                ".example.v1.PingResp",
+                &["PingReq", "PingResp"],
+            );
+            vec![wkt, svc]
+        }
+
+        /// Output of `generate_files`, the `connectrpc-build` layout.
+        fn unified(input: &str, configure: impl FnOnce(&mut Options)) -> String {
+            let mut options = Options::default();
+            configure(&mut options);
+            generate_files(&files(input), &["ping.proto".into()], &options)
+                .unwrap()
+                .iter()
+                .map(|f| f.content.as_str())
+                .collect()
+        }
+
+        /// Output of `protoc-gen-connect-rust` with the plugin options in
+        /// `parameter`.
+        fn plugin(input: &str, parameter: &str) -> String {
+            let request = CodeGeneratorRequest {
+                parameter: Some(parameter.into()),
+                file_to_generate: vec!["ping.proto".into()],
+                proto_file: files(input),
+                ..Default::default()
+            };
+            generate(&request)
+                .unwrap()
+                .file
+                .iter()
+                .filter_map(|f| f.content.as_deref())
+                .collect()
+        }
+
+        fn reflection(options: &mut Options) {
+            options.buffa.generate_reflection = true;
+        }
+
+        /// The `with_request_type` and `with_response_type` calls in `out`.
+        fn calls(out: &str) -> (usize, usize) {
+            (
+                out.matches("with_request_type(").count(),
+                out.matches("with_response_type(").count(),
+            )
+        }
+
+        #[test]
+        fn recorded_for_types_generated_with_reflection() {
+            let out = unified(LOCAL, reflection);
+            assert_eq!(calls(&out), (2, 2), "{out}");
+            // Strip whitespace, and the trailing commas prettyplease adds to
+            // wrapped calls.
+            let flat = out
+                .split_whitespace()
+                .collect::<String>()
+                .replace(",)", ")");
+            for call in [
+                "with_request_type(PING_SERVICE_PING_SPEC.procedure,::connectrpc::reflect::MessageType::of::<PingReq>())",
+                "with_response_type(PING_SERVICE_PING_SPEC.procedure,::connectrpc::reflect::MessageType::of::<PingResp>())",
+                "with_request_type(::connectrpc::reflect::MessageType::of::<PingReq>())",
+                "with_response_type(::connectrpc::reflect::MessageType::of::<PingResp>())",
+            ] {
+                assert!(flat.contains(call), "missing {call}: {out}");
+            }
+        }
+
+        #[test]
+        fn not_recorded_without_reflection() {
+            assert_eq!(calls(&unified(LOCAL, |_| {})), (0, 0));
+        }
+
+        #[test]
+        fn not_recorded_when_reflection_is_gated() {
+            // Use vtable mode: buffa-codegen 0.9.2 panics when it gates
+            // bridge-mode reflection.
+            let gated_reflection = |options: &mut Options| {
+                reflection(options);
+                options.buffa.generate_reflection_vtable = true;
+            };
+            let gate_reflect = unified(LOCAL, |options| {
+                gated_reflection(options);
+                options.buffa.gate_reflect_on_crate_feature = true;
+            });
+            assert_eq!(calls(&gate_reflect), (0, 0), "{gate_reflect}");
+            let gate_all = unified(LOCAL, |options| {
+                gated_reflection(options);
+                options.buffa.gate_impls_on_crate_features = true;
+            });
+            assert_eq!(calls(&gate_all), (0, 0), "{gate_all}");
+        }
+
+        #[test]
+        fn extern_request_type_is_skipped_but_local_response_is_recorded() {
+            let out = unified(WKT, reflection);
+            assert_eq!(calls(&out), (0, 2), "{out}");
+        }
+
+        #[test]
+        fn not_recorded_by_the_plugin() {
+            let out = plugin(LOCAL, "buffa_module=crate::proto");
+            assert_eq!(calls(&out), (0, 0), "{out}");
+        }
+
+        #[test]
+        fn option_records_extern_types() {
+            let out = unified(WKT, |options| options.reflect_all_message_types = true);
+            assert_eq!(calls(&out), (2, 2), "{out}");
+            assert!(
+                out.contains("buffa_types::google::protobuf::Empty"),
+                "{out}"
+            );
+        }
+
+        #[test]
+        fn plugin_option_records_types() {
+            let out = plugin(LOCAL, "buffa_module=crate::proto,reflect_all_message_types");
+            assert_eq!(calls(&out), (2, 2), "{out}");
+            for ty in [
+                "crate::proto::example::v1::PingReq",
+                "crate::proto::example::v1::PingResp",
+            ] {
+                assert!(out.contains(ty), "missing {ty}: {out}");
+            }
+        }
     }
 
     /// Format `generate_service` output for a single-service file using

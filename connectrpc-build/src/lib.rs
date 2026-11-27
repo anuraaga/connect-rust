@@ -212,6 +212,18 @@ impl Config {
         self
     }
 
+    /// Record every method's request and response types, including ones
+    /// generated elsewhere, so that interceptors can read them with
+    /// `reflect_request` and `reflect_response` (default: `false`). Every
+    /// request and response type must then implement buffa's `Reflectable`,
+    /// even if your crate doesn't enable connectrpc's `reflect` feature. See
+    /// [`Options::reflect_all_message_types`](connectrpc_codegen::codegen::Options::reflect_all_message_types).
+    #[must_use]
+    pub fn reflect_all_message_types(mut self, enabled: bool) -> Self {
+        self.options.reflect_all_message_types = enabled;
+        self
+    }
+
     /// Select which messages get `::connectrpc::Encodable` view impls
     /// (default: [`EncodableImpls::Outputs`] — RPC output types only).
     ///

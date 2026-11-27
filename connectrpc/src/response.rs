@@ -67,6 +67,10 @@ pub struct RequestContext {
     /// the service (a hand-rolled test, a tower layer), which is why this is
     /// the service's value rather than a global.
     pub(crate) decode_options: buffa::DecodeOptions,
+    /// The dispatched method's request message type, when recorded.
+    pub(crate) request_type: Option<crate::reflect::MessageType>,
+    /// The dispatched method's response message type, when recorded.
+    pub(crate) response_type: Option<crate::reflect::MessageType>,
 }
 
 impl RequestContext {
@@ -80,6 +84,8 @@ impl RequestContext {
             protocol: None,
             path: None,
             decode_options: buffa::DecodeOptions::new(),
+            request_type: None,
+            response_type: None,
         }
     }
 
@@ -116,6 +122,38 @@ impl RequestContext {
     #[must_use]
     pub fn with_spec(mut self, spec: Option<crate::spec::Spec>) -> Self {
         self.spec = spec;
+        self
+    }
+
+    /// Attach the method's [`Spec`] and message types.
+    ///
+    /// [`Spec`]: crate::spec::Spec
+    #[must_use]
+    pub(crate) fn with_method(
+        mut self,
+        method: Option<crate::dispatcher::MethodDescriptor>,
+    ) -> Self {
+        self.spec = method.and_then(|method| method.spec);
+        self.request_type = method.and_then(|method| method.request_type);
+        self.response_type = method.and_then(|method| method.response_type);
+        self
+    }
+
+    /// Attach the method's request type, for `reflect_request`. The
+    /// dispatcher sets it from the route; set it yourself to test an
+    /// interceptor without a service.
+    #[must_use]
+    pub fn with_request_type(mut self, message_type: Option<crate::reflect::MessageType>) -> Self {
+        self.request_type = message_type;
+        self
+    }
+
+    /// Attach the method's response type, for `reflect_response`. The
+    /// dispatcher sets it from the route; set it yourself to test an
+    /// interceptor without a service.
+    #[must_use]
+    pub fn with_response_type(mut self, message_type: Option<crate::reflect::MessageType>) -> Self {
+        self.response_type = message_type;
         self
     }
 
@@ -241,6 +279,66 @@ impl RequestContext {
     /// procedure path.
     pub fn spec(&self) -> Option<crate::spec::Spec> {
         self.spec
+    }
+
+    /// Decode `payload` as the method's request type and return its
+    /// reflection, so that an interceptor, such as a validator, can read
+    /// requests without knowing their types.
+    ///
+    /// Returns `None` if no request type was recorded. For which types
+    /// generated code records, see `Options::reflect_all_message_types` in
+    /// `connectrpc-codegen`. An interceptor that lets requests with `None`
+    /// through leaves those methods unchecked.
+    ///
+    /// The decoded message is cached in the payload, and handlers that take
+    /// owned messages reuse it. Generated handlers read views, so they
+    /// decode the request again. Use vtable reflection
+    /// (`generate_reflection_vtable`), since bridge reflection also
+    /// re-encodes the message on every call.
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidArgument`](crate::ErrorCode::InvalidArgument) if the
+    ///   payload doesn't decode as the request type.
+    /// - [`Internal`](crate::ErrorCode::Internal) if the payload was already
+    ///   decoded as, or replaced with, a different type.
+    #[cfg(feature = "reflect")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "reflect")))]
+    pub fn reflect_request<'a>(
+        &self,
+        payload: &'a crate::Payload,
+    ) -> Option<Result<crate::reflect::ReflectCow<'a>, crate::ConnectError>> {
+        self.request_type
+            .map(|request_type| request_type.reflect(payload))
+    }
+
+    /// Decode `payload` as the method's response type and return its
+    /// reflection, as [`reflect_request`](Self::reflect_request) does for
+    /// requests. Use it on `UnaryResponse::body`, or on each item of a
+    /// response stream.
+    ///
+    /// The server has already encoded the response, so this decodes it
+    /// again, under the default decode limits.
+    ///
+    /// # Errors
+    ///
+    /// [`Internal`](crate::ErrorCode::Internal) if the payload doesn't decode
+    /// as the response type, or was already decoded as, or replaced with, a
+    /// different type. It's `Internal` because the server, not the client,
+    /// produced the response.
+    #[cfg(feature = "reflect")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "reflect")))]
+    pub fn reflect_response<'a>(
+        &self,
+        payload: &'a crate::Payload,
+    ) -> Option<Result<crate::reflect::ReflectCow<'a>, crate::ConnectError>> {
+        let reflected = self.response_type?.reflect(payload);
+        Some(reflected.map_err(|error| match error.code {
+            crate::ErrorCode::InvalidArgument => {
+                crate::ConnectError::internal(error.message.unwrap_or_default())
+            }
+            _ => error,
+        }))
     }
 
     /// The wire protocol negotiated for this request, when known.
